@@ -4,8 +4,11 @@
 //   DB             D1 database binding (patterns and projects)
 //   FILES          KV namespace binding (pattern PDFs)
 //   SYNC_PASSWORD  secret; the app sends it in the X-Sync-Key header
-//   ANTHROPIC_API_KEY  optional secret; lets every signed-in device read patterns
-//                      without keeping a key of its own
+//   ANTHROPIC_API_KEY  secret used for pattern reading; it never leaves the server
+//
+// Protections: every route needs SYNC_PASSWORD; a network that sends 10 wrong passwords within
+// 15 minutes is refused until the window passes; the Claude route only accepts pattern-reading
+// requests (one model, capped output, no tools) and at most DAILY_CLAUDE_LIMIT calls a day.
 //
 // Routes:
 //   GET    /api/ping                 check the password
@@ -28,6 +31,12 @@ async function sameSecret(a, b) {
   return diff === 0;
 }
 
+const MAX_FAILS = 10, FAIL_WINDOW = 15 * 60 * 1000;
+const DAILY_CLAUDE_LIMIT = 60; // one pattern read can take a few calls (retries, page-image fallback)
+const CLAUDE_MODELS = new Set(["claude-opus-5-5"]);
+const CLAUDE_FIELDS = new Set(["model", "max_tokens", "thinking", "output_config", "system", "messages", "stream", "fallbacks"]);
+const CLAUDE_BETAS = new Set(["server-side-fallback-2026-07-01"]);
+
 const KINDS = new Set(["patterns", "projects"]);
 const ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 
@@ -36,7 +45,9 @@ async function ensureTable(db) {
   if (tableReady) return;
   await db.batch([
     db.prepare("CREATE TABLE IF NOT EXISTS docs (kind TEXT NOT NULL, id TEXT NOT NULL, t INTEGER NOT NULL, st INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, data TEXT, PRIMARY KEY (kind, id))"),
-    db.prepare("CREATE INDEX IF NOT EXISTS docs_st ON docs (st)")
+    db.prepare("CREATE INDEX IF NOT EXISTS docs_st ON docs (st)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS auth_fail (ip TEXT PRIMARY KEY, n INTEGER NOT NULL, first INTEGER NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, n INTEGER NOT NULL)")
   ]);
   tableReady = true;
 }
@@ -45,7 +56,21 @@ export async function onRequest({ request, env, params }) {
   if (!env.DB || !env.FILES || !env.SYNC_PASSWORD) {
     return json({ error: "not_configured", missing: ["DB", "FILES", "SYNC_PASSWORD"].filter((k) => !env[k]) }, 503);
   }
-  if (!(await sameSecret(request.headers.get("x-sync-key") || "", env.SYNC_PASSWORD))) return json({ error: "wrong_password" }, 401);
+  await ensureTable(env.DB);
+
+  // password guessing: refuse a network for a while after repeated wrong passwords
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const now = Date.now();
+  const fails = (await env.DB.prepare("SELECT n, first FROM auth_fail WHERE ip = ?").bind(ip).all()).results[0];
+  if (fails && fails.n >= MAX_FAILS && now - fails.first < FAIL_WINDOW) return json({ error: "locked" }, 429);
+  if (!(await sameSecret(request.headers.get("x-sync-key") || "", env.SYNC_PASSWORD))) {
+    await env.DB.prepare(
+      "INSERT INTO auth_fail (ip, n, first) VALUES (?1, 1, ?2) ON CONFLICT (ip) DO UPDATE SET " +
+      "n = CASE WHEN ?2 - first > ?3 THEN 1 ELSE n + 1 END, first = CASE WHEN ?2 - first > ?3 THEN ?2 ELSE first END"
+    ).bind(ip, now, FAIL_WINDOW).run();
+    return json({ error: "wrong_password" }, 401);
+  }
+  if (fails) await env.DB.prepare("DELETE FROM auth_fail WHERE ip = ?").bind(ip).run();
 
   const parts = Array.isArray(params.path) ? params.path : [params.path].filter(Boolean);
   const route = parts[0] || "";
@@ -56,14 +81,23 @@ export async function onRequest({ request, env, params }) {
   if (route === "claude") {
     if (!env.ANTHROPIC_API_KEY) return json({ error: "no_claude_key" }, 503);
     if (method !== "POST" || parts.slice(1).join("/") !== "v1/messages") return json({ error: "not_found" }, 404);
+    // only the app's own pattern-reading request goes through, so a leaked password can't be used for anything else
+    let body;
+    try { body = await request.json(); } catch (e) { return json({ error: "bad_json" }, 400); }
+    const okShape = body && CLAUDE_MODELS.has(body.model) && Number.isInteger(body.max_tokens) && body.max_tokens <= 64000 &&
+      Object.keys(body).every((k) => CLAUDE_FIELDS.has(k)) && Array.isArray(body.messages) && body.messages.length === 1;
+    if (!okShape) return json({ error: "not_allowed" }, 400);
+    const day = new Date().toISOString().slice(0, 10);
+    const used = (await env.DB.prepare("INSERT INTO usage (day, n) VALUES (?1, 1) ON CONFLICT (day) DO UPDATE SET n = n + 1 RETURNING n").bind(day).all()).results[0];
+    if (used && used.n > DAILY_CLAUDE_LIMIT) return json({ error: "daily_limit" }, 429);
     const headers = {
       "content-type": "application/json",
       "x-api-key": env.ANTHROPIC_API_KEY,
       "anthropic-version": request.headers.get("anthropic-version") || "2023-06-01"
     };
-    const beta = request.headers.get("anthropic-beta");
-    if (beta) headers["anthropic-beta"] = beta;
-    const upstream = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: await request.arrayBuffer() });
+    const beta = (request.headers.get("anthropic-beta") || "").split(",").map((b) => b.trim()).filter((b) => CLAUDE_BETAS.has(b));
+    if (beta.length) headers["anthropic-beta"] = beta.join(",");
+    const upstream = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: JSON.stringify(body) });
     // stream Anthropic's answer straight back to the app
     return new Response(upstream.body, {
       status: upstream.status,
@@ -72,8 +106,6 @@ export async function onRequest({ request, env, params }) {
   }
 
   if (route === "docs") {
-    await ensureTable(env.DB);
-
     if (method === "GET") {
       const since = Number(new URL(request.url).searchParams.get("since")) || 0;
       // step back a little so writes landing in the same instant are never skipped; re-sent docs are harmless

@@ -149,6 +149,8 @@ const Sync = {
   },
   soon(ms) {
     if (!this.pass()) return;
+    // after a refused password, wait for the knitter to fix it instead of retrying (retries would trip the server's lockout)
+    if (this.state === "error" && (this.code === "wrong_password" || this.code === "locked")) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.run(), ms == null ? 2000 : ms);
   },
@@ -164,6 +166,15 @@ const Sync = {
     }
     return res;
   },
+  // asks Cloudflare whether ANTHROPIC_API_KEY is set; remembered so reading also works offline-first
+  async checkServer() {
+    const before = serverKey();
+    const info = await (await this.api("ping")).json();
+    lsSet("knit-server-claude", info.claude ? "1" : null);
+    this.checkedServer = true;
+    if (before !== !!info.claude) refresh();
+    return !!info.claude;
+  },
   set(state, code) { this.state = state; this.code = code || ""; renderSyncState(); },
   async run() {
     if (!this.pass()) { this.set("off"); return; }
@@ -172,11 +183,7 @@ const Sync = {
     clearTimeout(this.timer);
     this.set("syncing");
     try {
-      if (!this.checkedServer) {
-        const info = await (await this.api("ping")).json();
-        lsSet("knit-server-claude", info.claude ? "1" : null);
-        this.checkedServer = true;
-      }
+      if (!this.checkedServer) await this.checkServer();
       if (!lsGet("knit-synced-once")) {
         await this.pull(true);
         this.markAll();
@@ -296,7 +303,7 @@ function renderSyncState() {
     syncing: "Syncing…",
     ok: "Synced",
     offline: "Offline · saved here",
-    error: Sync.code === "wrong_password" ? "Sync password wrong" : Sync.code === "not_configured" ? "Sync not set up" : "Sync problem"
+    error: Sync.code === "wrong_password" ? "Sync password wrong" : Sync.code === "locked" ? "Sync paused (too many tries)" : Sync.code === "not_configured" ? "Sync not set up" : "Sync problem"
   };
   el.textContent = map[Sync.state] || "";
   el.className = "syncstate" + (Sync.state === "error" ? " warn" : "");
@@ -611,7 +618,7 @@ function renderHome() {
   }
 
   $("addNote").className = "hint";
-  $("addNote").textContent = canRead() ? "Claude will read each PDF and turn it into row-by-row steps." : "Add your Anthropic API key in Settings and Claude will turn each PDF into row-by-row steps.";
+  $("addNote").textContent = canRead() ? "Claude will read each PDF and turn it into row-by-row steps." : readSetupMsg();
   $("patternList").innerHTML = '<ul class="list">' + pats.map((p) => {
     const st = patternStatus(p);
     return '<li class="item"><div><p class="item-name">' + esc(p.name) + '</p><p class="item-meta">' + esc(patternMeta(p)) + '</p></div><div class="chips"><span class="chip ' + st.cls + '">' + esc(st.text) + "</span></div>" +
@@ -749,11 +756,12 @@ $("pdfInput").addEventListener("change", function () {
 /* ============================================================
    Claude: read a PDF into row-by-row steps
    ============================================================ */
-const KEY_NAME = "knit-anthropic-key";
-const getKey = () => lsGet(KEY_NAME) || "";
+// Older versions could keep an API key on the device; the key now lives only in Cloudflare, so remove any left behind.
+lsSet("knit-anthropic-key", null);
 // the Cloudflare app can hold the key instead (ANTHROPIC_API_KEY secret), so any synced device can read patterns
 const serverKey = () => !!Sync.pass() && lsGet("knit-server-claude") === "1";
-const canRead = () => serverKey() || !!getKey();
+const canRead = () => serverKey();
+const readSetupMsg = () => (Sync.pass() ? "Add the ANTHROPIC_API_KEY secret in Cloudflare and Claude will turn each PDF into row-by-row steps." : "Turn on sync in Settings and Claude will turn each PDF into row-by-row steps.");
 const reading = {};
 
 const GUIDE_SCHEMA = {
@@ -888,16 +896,16 @@ async function patternContent(fileId, onStatus, asImages) {
 async function readPattern(patId) {
   const pat = S.patterns[patId];
   if (!pat || pat.kind !== "pdf" || reading[patId]) return;
-  if (!canRead()) { toast("Add your API key in Settings first."); return; }
+  if (!canRead() && Sync.pass()) { try { await Sync.checkServer(); } catch (e) {} }
+  if (!canRead()) { toast(readSetupMsg()); refresh(); return; }
   reading[patId] = { chars: 0 };
   pat.guideStatus = "reading"; pat.guideError = "";
   save("patterns", pat);
   refresh();
   try {
     const { Anthropic } = await import("./vendor/anthropic-sdk.mjs");
-    const client = serverKey()
-      ? new Anthropic({ apiKey: "stored-in-cloudflare", baseURL: new URL("api/claude", location.href).href, defaultHeaders: { "x-sync-key": Sync.pass() }, dangerouslyAllowBrowser: true, maxRetries: 2 })
-      : new Anthropic({ apiKey: getKey(), dangerouslyAllowBrowser: true, maxRetries: 2 });
+    // requests go to this app's own Cloudflare function, which adds the key; the key never reaches the device
+    const client = new Anthropic({ apiKey: "stored-in-cloudflare", baseURL: new URL("api/claude", location.href).href, defaultHeaders: { "x-sync-key": Sync.pass() }, dangerouslyAllowBrowser: true, maxRetries: 2 });
     const onStatus = (msg) => { reading[patId].msg = msg; reading[patId].chars = 0; updateReadProgress(patId); };
     let content = await patternContent(pat.fileId, onStatus, false);
     const direct = content[0].type === "document";
@@ -980,7 +988,10 @@ async function readPattern(patId) {
 function explainError(e) {
   const st = e && e.status;
   const proxyCode = e && e.error && typeof e.error.error === "string" ? e.error.error : "";
-  if (proxyCode === "no_claude_key") return "The API key isn’t set in Cloudflare yet. Add the ANTHROPIC_API_KEY secret, or save a key in Settings.";
+  if (proxyCode === "no_claude_key") return "The API key isn’t set in Cloudflare yet. Add the ANTHROPIC_API_KEY secret, then retry the deployment.";
+  if (proxyCode === "daily_limit") return "Today’s pattern-reading limit is used up. Try again tomorrow.";
+  if (proxyCode === "locked") return "Too many wrong sync passwords from this network. Wait 15 minutes, then try again.";
+  if (proxyCode === "not_allowed") return "The server refused this request. Update the app and try again.";
   if (proxyCode === "wrong_password") return "Your sync password no longer matches Cloudflare. Turn sync off and on again in Settings.";
   if (st === 401) return "Your API key wasn’t accepted. Check it in Settings.";
   if (st === 403) return "Your API key doesn’t have permission to use this model.";
@@ -1229,7 +1240,7 @@ function renderTracker(animate) {
       const st = pat.guideStatus;
       if (reading[pat.id]) h += '<div class="until">Claude is turning this pattern into row-by-row steps. You can keep counting rows meanwhile.</div>';
       else if (st === "error") h += '<div class="until">Claude couldn’t read this pattern yet. Open it from Patterns to try again.</div>';
-      else if (!canRead()) h += '<div class="until">Add your API key in Settings to get row-by-row steps for this pattern.</div>';
+      else if (!canRead()) h += '<div class="until">' + esc(readSetupMsg()) + "</div>";
       else h += '<div class="until"><button type="button" class="btn block" id="readNow">Turn into row-by-row steps</button></div>';
     }
     card.className = "card";
@@ -1389,7 +1400,7 @@ function renderPatternInfo() {
     else if (pat.guideStatus === "error") rb = '<div class="readbox"><p class="hint warn">' + esc(pat.guideError) + '</p><button type="button" class="btn" id="readBtn">Read pattern again</button></div>';
     else if (pat.guideStatus !== "ready") rb = canRead()
       ? '<div class="readbox"><p>Turn this PDF into row-by-row steps with techniques.</p><button type="button" class="btn primary" id="readBtn">Read pattern</button></div>'
-      : '<div class="readbox"><p>Add your Anthropic API key in Settings and Claude will turn this PDF into row-by-row steps.</p><button type="button" class="btn" id="goSettings">Open settings</button></div>';
+      : '<div class="readbox"><p>' + esc(readSetupMsg()) + '</p><button type="button" class="btn" id="goSettings">Open settings</button></div>';
   }
   $("patRead").innerHTML = rb;
   if ($("readBtn")) $("readBtn").addEventListener("click", () => readPattern(pat.id));
@@ -1625,12 +1636,12 @@ function openSettings() {
   view.name = "settings";
   show("settings");
   $("app").classList.remove("wide");
-  $("apiKey").value = "";
-  const k = getKey();
-  $("keyNote").className = "hint";
-  $("keyNote").textContent = serverKey()
-    ? "Pattern reading uses the key stored in Cloudflare, so this device doesn’t need its own." + (k ? " You can remove the key saved here." : "")
-    : k ? "A key is saved on this device (ends in …" + k.slice(-4) + ")." : "No key saved yet.";
+  const showKeyState = () => {
+    $("keyNote").className = "hint";
+    $("keyNote").textContent = serverKey() ? "Ready: pattern reading uses the key stored in Cloudflare." : readSetupMsg();
+  };
+  showKeyState();
+  if (Sync.pass()) Sync.checkServer().then(() => { if (view.name === "settings") showKeyState(); }, () => {});
   $("backupNote").textContent = "";
   renderSyncSettings();
   $("appVersion").textContent = "Version " + APP_VERSION;
@@ -1647,6 +1658,7 @@ $("openSettings").addEventListener("click", openSettings);
 
 function syncErrorText(code, missing) {
   if (code === "wrong_password") return "That password doesn’t match the SYNC_PASSWORD set in Cloudflare.";
+  if (code === "locked") return "Too many wrong passwords were tried from this network, so the server is refusing it for 15 minutes. Wait, then turn sync on again.";
   if (code === "not_configured") return "Sync isn’t set up in Cloudflare yet" + (missing && missing.length ? " (missing: " + missing.join(", ") + ")" : "") + ". Add the settings, then redeploy.";
   return "";
 }
@@ -1690,16 +1702,6 @@ $("syncDisconnect").addEventListener("click", () => {
   toast("Sync is off on this device. Your data stays here.");
 });
 $("setBack").addEventListener("click", () => goHome());
-$("saveKey").addEventListener("click", () => {
-  const k = $("apiKey").value.trim();
-  if (!/^sk-ant-/.test(k)) { $("keyNote").className = "hint warn"; $("keyNote").textContent = "That doesn’t look like an Anthropic API key. Keys start with sk-ant-."; return; }
-  lsSet(KEY_NAME, k);
-  $("apiKey").value = "";
-  $("keyNote").className = "hint";
-  $("keyNote").textContent = "Key saved on this device (ends in …" + k.slice(-4) + ").";
-  toast("API key saved");
-});
-$("clearKey").addEventListener("click", () => { lsSet(KEY_NAME, null); $("keyNote").className = "hint"; $("keyNote").textContent = "Key removed from this device."; });
 
 function bufToB64(buf) {
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.onerror = () => rej(r.error); r.readAsDataURL(new Blob([buf])); });
@@ -1785,7 +1787,7 @@ setInterval(() => { if (document.visibilityState === "visible") Sync.soon(0); },
 /* ============================================================
    Start
    ============================================================ */
-const APP_VERSION = "2026-11-08.3";
+const APP_VERSION = "2026-12-26.1";
 if ("serviceWorker" in navigator) {
   // when a new version takes over, reload once so it's used straight away (progress is already saved)
   const hadController = !!navigator.serviceWorker.controller;

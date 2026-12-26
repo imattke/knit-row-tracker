@@ -36,11 +36,16 @@ The sync API lives in `functions/api/[[path]].js`. The database table is created
 - **Android (Chrome):** open the site → menu → **Install app** (or **Add to Home screen**).
 
 ## Pattern reading
-Get an Anthropic API key from https://console.anthropic.com/settings/keys, then either:
-- **Recommended:** Pages project → **Settings → Variables and Secrets → Add**, type **Secret**, name `ANTHROPIC_API_KEY`, then redeploy. Every device with sync on can read patterns through `/api/claude`, and no device stores the key.
-- Or paste the key in the app's Settings on one device. It's stored only there and sent only to Anthropic.
+Get an Anthropic API key from https://console.anthropic.com/settings/keys and add it to the Pages project: **Settings → Variables and Secrets → Add**, type **Secret**, name `ANTHROPIC_API_KEY`, then retry the latest deployment. Every device with sync on reads patterns through `/api/claude`; the key is never sent to or stored on a device.
 
 Keep the app open while a pattern is being read; it usually takes a minute or two.
+
+## Security
+- Every `/api` route needs the sync password. A network that sends 10 wrong passwords within 15 minutes is refused until the window passes.
+- `/api/claude` accepts only the app's pattern-reading request (one model, capped output, no tools, no other betas) and at most 60 calls a day.
+- `_headers` sets a Content-Security-Policy that only lets the page talk to its own origin, and blocks framing.
+- No secrets are in this repository: they live in Cloudflare (`SYNC_PASSWORD`, `ANTHROPIC_API_KEY`).
+- Use a long sync password (four or more random words), and set a monthly spend limit in the Anthropic console.
 
 ## Files
 - `index.html`: markup and styles
