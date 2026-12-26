@@ -993,8 +993,8 @@ function explainError(e) {
   if (proxyCode === "locked") return "Too many wrong sync passwords from this network. Wait 15 minutes, then try again.";
   if (proxyCode === "not_allowed") return "The server refused this request. Update the app and try again.";
   if (proxyCode === "wrong_password") return "Your sync password no longer matches Cloudflare. Turn sync off and on again in Settings.";
-  if (st === 401) return "Your API key wasn’t accepted. Check it in Settings.";
-  if (st === 403) return "Your API key doesn’t have permission to use this model.";
+  if (st === 401) return "Anthropic didn’t accept the API key stored in Cloudflare. Check ANTHROPIC_API_KEY there, then retry the latest deployment.";
+  if (st === 403) return "The API key stored in Cloudflare doesn’t have permission to use this model.";
   if (st === 429) return "Too many requests right now. Wait a minute and try again.";
   if (st === 413) return "This pattern was too large to send to Claude in one request.";
   if (st === 400) return "Claude couldn\u2019t read this file: " + ((e.error && e.error.error && e.error.error.message) || e.message || "bad request");
@@ -1787,7 +1787,7 @@ setInterval(() => { if (document.visibilityState === "visible") Sync.soon(0); },
 /* ============================================================
    Start
    ============================================================ */
-const APP_VERSION = "2026-12-26.1";
+const APP_VERSION = "2026-12-26.2";
 if ("serviceWorker" in navigator) {
   // when a new version takes over, reload once so it's used straight away (progress is already saved)
   const hadController = !!navigator.serviceWorker.controller;
