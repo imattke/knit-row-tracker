@@ -37,6 +37,9 @@ const CLAUDE_MODELS = new Set(["claude-opus-5-5"]);
 const CLAUDE_FIELDS = new Set(["model", "max_tokens", "thinking", "output_config", "system", "messages", "stream", "fallbacks"]);
 const CLAUDE_BETAS = new Set(["server-side-fallback-2026-07-01"]);
 
+// the API key secret, under either spelling used in the Cloudflare settings
+const claudeKey = (env) => env.ANTHROPIC_API_KEY || env.Anthropic_API_Key || "";
+
 const KINDS = new Set(["patterns", "projects"]);
 const ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 
@@ -76,10 +79,10 @@ export async function onRequest({ request, env, params }) {
   const route = parts[0] || "";
   const method = request.method;
 
-  if (route === "ping") return json({ ok: true, claude: !!env.ANTHROPIC_API_KEY });
+  if (route === "ping") return json({ ok: true, claude: !!claudeKey(env) });
 
   if (route === "claude") {
-    if (!env.ANTHROPIC_API_KEY) return json({ error: "no_claude_key" }, 503);
+    if (!claudeKey(env)) return json({ error: "no_claude_key" }, 503);
     if (method !== "POST" || parts.slice(1).join("/") !== "v1/messages") return json({ error: "not_found" }, 404);
     // only the app's own pattern-reading request goes through, so a leaked password can't be used for anything else
     let body;
@@ -92,7 +95,7 @@ export async function onRequest({ request, env, params }) {
     if (used && used.n > DAILY_CLAUDE_LIMIT) return json({ error: "daily_limit" }, 429);
     const headers = {
       "content-type": "application/json",
-      "x-api-key": env.ANTHROPIC_API_KEY,
+      "x-api-key": claudeKey(env),
       "anthropic-version": request.headers.get("anthropic-version") || "2023-06-01"
     };
     const beta = (request.headers.get("anthropic-beta") || "").split(",").map((b) => b.trim()).filter((b) => CLAUDE_BETAS.has(b));
