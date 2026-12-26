@@ -342,33 +342,50 @@ function guideOf(pat) {
   if (pat.kind === "builtin") return BUILTIN_GUIDE;
   return pat.guideStatus === "ready" && pat.guide && pat.guide.sections && pat.guide.sections.length ? pat.guide : null;
 }
-/* Sizes. Claude writes every size-dependent value as {{v1|v2|v3}} (one value per size, in the
+/* Sizes and versions. Claude writes every size-dependent value as {{v1|v2|v3}} (one value per size, in the
    pattern's size order) and starts a step that applies to some sizes only with {{only:2,3}}.
-   Sections and rows can also be limited to some sizes, and a section's repeat count can differ by size. */
+   Sections and rows can also be limited to some sizes, and a section's repeat count can differ by size.
+   Versions (a pattern's variations, such as "Version 2: sections 1 and 3") work the same way without
+   per-value markers: sections and rows list the versions they belong to in only_versions, and a step for
+   some versions only starts with {{ver:0,2}}. Sizes and versions are independent. */
 const sizesOf = (g) => (g && Array.isArray(g.sizes) && g.sizes.length > 1 ? g.sizes : []);
-const ONLY_RE = /^\s*\{\{only:([\d,\s]+)\}\}\s*/;
+const versionsOf = (g) => (g && Array.isArray(g.versions) && g.versions.length > 1 ? g.versions : []);
+const versionName = (v) => (v && typeof v === "object" ? v.name : String(v || ""));
+const PREFIX_RE = /^\s*\{\{(only|ver):([\d,\s]+)\}\}\s*/;
 const sizeList = (str) => str.split(",").map((x) => parseInt(x, 10)).filter((x) => !isNaN(x));
 function hasSize(g, size) { return typeof size === "number" && size >= 0 && size < sizesOf(g).length; }
+function hasVersion(g, ver) { return typeof ver === "number" && ver >= 0 && ver < versionsOf(g).length; }
 
-// the pattern as it reads for one size: other sizes' sections, rows and steps removed, repeat counts for this size
-function sizedGuide(g, size) {
-  if (!g || !hasSize(g, size)) return g;
+// the pattern as it reads for one size and/or one version: other sizes' and versions' sections, rows and steps
+// removed, repeat counts for this size. A dimension that isn't chosen is left as is.
+function variantGuide(g, size, ver) {
+  const useSize = !!g && hasSize(g, size), useVer = !!g && hasVersion(g, ver);
+  if (!useSize && !useVer) return g;
   const n = sizesOf(g).length;
-  const keep = (arr) => !Array.isArray(arr) || !arr.length || arr.includes(size);
+  const keep = (arr, use, i) => !use || !Array.isArray(arr) || !arr.length || arr.includes(i);
+  const keepPart = (x) => keep(x.only_sizes, useSize, size) && keep(x.only_versions, useVer, ver);
   const sections = [];
   g.sections.forEach((s, si) => {
-    if (!keep(s.only_sizes)) return;
+    if (!keepPart(s)) return;
     let times = s.repeat_times;
-    if (Array.isArray(s.repeat_times_by_size) && s.repeat_times_by_size.length === n) times = s.repeat_times_by_size[size];
+    if (useSize && Array.isArray(s.repeat_times_by_size) && s.repeat_times_by_size.length === n) times = s.repeat_times_by_size[size];
     if (s.repeat_type === "times" && times === 0) return;
     const rows = [];
     s.rows.forEach((r, ri) => {
-      if (!keep(r.only_sizes)) return;
+      if (!keepPart(r)) return;
       const steps = [];
       r.steps.forEach((t) => {
-        const m = ONLY_RE.exec(t);
-        if (!m) steps.push(t);
-        else if (sizeList(m[1]).includes(size)) steps.push(t.slice(m[0].length));
+        // a step can start with {{only:..}} and/or {{ver:..}}; drop it if it isn't for the chosen size or version,
+        // and strip the prefixes for the dimensions that are chosen
+        let rest = t, ok = true, kept = "", m;
+        while ((m = PREFIX_RE.exec(rest))) {
+          const list = sizeList(m[2]);
+          if (m[1] === "only" && useSize) ok = ok && list.includes(size);
+          else if (m[1] === "ver" && useVer) ok = ok && list.includes(ver);
+          else kept += m[0].trim();
+          rest = rest.slice(m[0].length);
+        }
+        if (ok) steps.push(kept + rest);
       });
       if (steps.length) rows.push({ ...r, steps, _src: [si, ri] });
     });
@@ -379,14 +396,20 @@ function sizedGuide(g, size) {
 }
 function guideForProject(prj) {
   const pat = prj && S.patterns[prj.patternId];
-  return sizedGuide(guideOf(pat), prj && prj.sizeIdx);
+  return variantGuide(guideOf(pat), prj && prj.sizeIdx, prj && prj.versionIdx);
 }
-function sizeCtx(g, size) { const names = sizesOf(g); return names.length ? { names, size: hasSize(g, size) ? size : null } : null; }
+function sizeCtx(g, size, ver) {
+  const names = sizesOf(g), vnames = versionsOf(g).map(versionName);
+  if (!names.length && !vnames.length) return null;
+  return { names, size: hasSize(g, size) ? size : null, vnames, ver: hasVersion(g, ver) ? ver : null };
+}
 
-// turns size markers in already-escaped text into the chosen size's value, or every size's value
+// turns size and version markers in already-escaped text into the chosen size's value, or every size's value
 function sizeMarkup(h, ctx) {
   h = h.replace(/\{\{only:([\d,\s]+)\}\}\s*/g, (m, list) =>
-    ctx ? '<span class="szonly">' + esc(sizeList(list).map((i) => ctx.names[i] || "?").join(", ")) + " only:</span> " : "");
+    ctx && ctx.names.length ? '<span class="szonly">' + esc(sizeList(list).map((i) => ctx.names[i] || "?").join(", ")) + " only:</span> " : "");
+  h = h.replace(/\{\{ver:([\d,\s]+)\}\}\s*/g, (m, list) =>
+    ctx && ctx.vnames.length ? '<span class="szonly">' + esc(sizeList(list).map((i) => ctx.vnames[i] || "?").join(", ")) + " only:</span> " : "");
   return h.replace(/\{\{([^{}]*)\}\}/g, (m, inner) => {
     const vals = inner.split("|").map((v) => v.trim());
     if (vals.length === 1) return vals[0];
@@ -400,7 +423,7 @@ function plainText(text, ctx) { const d = document.createElement("div"); d.inner
 function countSizeIssues(g) {
   const n = sizesOf(g).length;
   let bad = 0;
-  const check = (t) => { (String(t || "").match(/\{\{(?!only:)[^{}]*\}\}/g) || []).forEach((m) => { const k = m.slice(2, -2).split("|").length; if (k > 1 && k !== n) bad++; }); };
+  const check = (t) => { (String(t || "").match(/\{\{(?!only:|ver:)[^{}]*\}\}/g) || []).forEach((m) => { const k = m.slice(2, -2).split("|").length; if (k > 1 && k !== n) bad++; }); };
   g.sections.forEach((s) => { check(s.title); check(s.repeat_until); s.rows.forEach((r) => { check(r.label); r.steps.forEach(check); }); });
   return bad;
 }
@@ -408,7 +431,7 @@ function countSizeIssues(g) {
 /* Checking Claude's rows against the PDF. Each row carries `source`, Claude's copy of the pattern's own wording.
    A row is flagged when that quote can't be found in the PDF's text, or when its steps use a number the quote doesn't contain. */
 const squash = (t) => String(t || "").toLowerCase().replace(/[\u2018\u2019']/g, "").replace(/[^a-z0-9\u00bc-\u00be]+/g, "");
-const numbersIn = (t) => String(t || "").replace(/\{\{only:[^}]*\}\}/g, "").replace(/[{}|]/g, " ").match(/\d+(?:[.,]\d+)?|[\u00bc-\u00be]/g) || [];
+const numbersIn = (t) => String(t || "").replace(/\{\{(?:only|ver):[^}]*\}\}/g, "").replace(/[{}|]/g, " ").match(/\d+(?:[.,]\d+)?|[\u00bc-\u00be]/g) || [];
 function quoteInPdf(source, pdfText) {
   const q = squash(source);
   if (!pdfText || q.length < 4) return null;
@@ -519,8 +542,11 @@ function repeatText(s, ctx) {
   if (s.repeat_type === "until") return "Repeat until " + fmtText(s.repeat_until.replace(/^until\s+/i, ""), ctx);
   return "";
 }
+function onlyVerNote(arr, ctx) {
+  return ctx && ctx.vnames.length && Array.isArray(arr) && arr.length ? ' <span class="szonly">' + esc(arr.map((i) => ctx.vnames[i] || "?").join(", ")) + " only</span>" : "";
+}
 function onlyNote(arr, ctx) {
-  return ctx && Array.isArray(arr) && arr.length ? ' <span class="szonly">' + esc(arr.map((i) => ctx.names[i] || "?").join(", ")) + " only</span>" : "";
+  return ctx && ctx.names.length && Array.isArray(arr) && arr.length ? ' <span class="szonly">' + esc(arr.map((i) => ctx.names[i] || "?").join(", ")) + " only</span>" : "";
 }
 
 /* ============================================================
@@ -587,6 +613,8 @@ function patternMeta(p) {
   if (p.size) bits.push(fmtSize(p.size));
   const sz = sizesOf(guideOf(p)).length;
   if (sz) bits.push(sz + " sizes");
+  const vz = versionsOf(guideOf(p)).length;
+  if (vz) bits.push(vz + " versions");
   bits.push(n ? n + (n === 1 ? " project" : " projects") : "no projects yet");
   return bits.join(" · ");
 }
@@ -679,14 +707,18 @@ $("sheet").addEventListener("submit", (e) => {
   } else closeSheet();
 });
 
-function detailFields(p, sizes) {
+function detailFields(p, sizes, versions) {
+  const version = versions && versions.length ? [{
+    name: "version", label: "Version you\u2019re making", type: "select", value: typeof p.versionIdx === "number" ? p.versionIdx : "",
+    options: [{ value: "", label: "Choose a version" }].concat(versions.map((v, i) => ({ value: i, label: versionName(v) + (v.description ? " \u2013 " + v.description : "") })))
+  }] : [];
   const size = sizes && sizes.length ? [{
     name: "size", label: "Size you\u2019re making", type: "select", value: typeof p.sizeIdx === "number" ? p.sizeIdx : "",
     options: [{ value: "", label: "Choose a size" }].concat(sizes.map((n, i) => ({ value: i, label: n })))
   }] : [];
   return [
     { name: "name", label: "Project name", value: p.name }
-  ].concat(size, [
+  ].concat(version, size, [
     { name: "started", label: "Started", type: "date", value: p.started },
     { name: "yarn", label: "Yarn", value: p.yarn, placeholder: "e.g. Drops Alpaca, 3 skeins, colour 6834" },
     { name: "gauge", label: "Gauge", value: p.gauge, placeholder: "e.g. 22 sts × 30 rows = 10 cm on 4 mm" },
@@ -698,14 +730,17 @@ function startProjectSheet(patId) {
   if (!pat) return;
   openSheet({
     title: "Start a project", from: "Pattern: " + pat.name, submit: "Add to projects",
-    fields: detailFields({ name: pat.name, started: today() }, sizesOf(guideOf(pat))),
+    fields: detailFields({ name: pat.name, started: today() }, sizesOf(guideOf(pat)), versionsOf(guideOf(pat))),
     onSubmit: (v) => {
       if (!v.name) throw new Error("Give the project a name.");
       const sizes = sizesOf(guideOf(pat));
+      const versions = versionsOf(guideOf(pat));
+      if (versions.length && v.version === "") throw new Error("Choose the version you\u2019re making.");
       if (sizes.length && v.size === "") throw new Error("Choose the size you\u2019re making.");
       save("projects", {
         id: newId("prj-"), name: v.name, patternId: patId, started: v.started || today(),
         sizeIdx: sizes.length ? Number(v.size) : null,
+        versionIdx: versions.length ? Number(v.version) : null,
         yarn: v.yarn, gauge: v.gauge, notes: v.notes, status: "active",
         progress: { sec: 0, row: 0, rep: 1, count: 0 }, repeatLen: 0, page: 1, zoom: 1, createdAt: Date.now()
       });
@@ -767,17 +802,21 @@ const reading = {};
 const GUIDE_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["title", "overview", "sizes", "sections", "techniques"],
+  required: ["title", "overview", "sizes", "versions", "sections", "techniques"],
   properties: {
     title: { type: "string" },
     sizes: { type: "array", items: { type: "string" } },
+    versions: {
+      type: "array",
+      items: { type: "object", additionalProperties: false, required: ["name", "description"], properties: { name: { type: "string" }, description: { type: "string" } } }
+    },
     overview: { type: "string" },
     sections: {
       type: "array",
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["title", "repeat_type", "repeat_times", "repeat_times_by_size", "repeat_until", "only_sizes", "rows"],
+        required: ["title", "repeat_type", "repeat_times", "repeat_times_by_size", "repeat_until", "only_sizes", "only_versions", "rows"],
         properties: {
           title: { type: "string" },
           repeat_type: { type: "string", enum: ["once", "times", "until"] },
@@ -785,17 +824,19 @@ const GUIDE_SCHEMA = {
           repeat_times_by_size: { type: "array", items: { type: "integer" } },
           repeat_until: { type: "string" },
           only_sizes: { type: "array", items: { type: "integer" } },
+          only_versions: { type: "array", items: { type: "integer" } },
           rows: {
             type: "array",
             items: {
               type: "object",
               additionalProperties: false,
-              required: ["label", "side", "only_sizes", "source", "steps"],
+              required: ["label", "side", "only_sizes", "only_versions", "source", "steps"],
               properties: {
                 label: { type: "string" },
                 source: { type: "string" },
                 side: { type: "string", enum: ["RS", "WS", ""] },
                 only_sizes: { type: "array", items: { type: "integer" } },
+                only_versions: { type: "array", items: { type: "integer" } },
                 steps: { type: "array", items: { type: "string" } }
               }
             }
@@ -833,6 +874,7 @@ How to structure it:
 - overview: a few short lines covering yarn, needles, gauge and sizes as the pattern states them.
 - title: the pattern's name.
 
+- Versions: if the pattern offers different versions, variations or options of the design (for example "Version 1: work sections 1 and 2", "Version 2: work sections 1 and 3", or a striped and a plain version), list them in versions in the pattern's order, each with the pattern's own name for it and a short description of what makes it different; otherwise versions is []. Write the whole pattern with every version's parts in order, and mark each section and row that belongs to only some versions with their positions in only_versions (0 for the first version); use [] for parts every version works. When a single step applies to only some versions, start it with {{ver:1,2}}. Sizes are separate from versions: a pattern can have both, and they are marked independently. Make sure that, for each version, the parts marked for it read as a complete pattern from start to finish.
 - Parts worked more than once: when the pattern says to work a part again ("work the second sleeve the same way", "make another"), write that part's sections out again in full, titled so they can be told apart ("Sleeve 1: ...", "Sleeve 2: ..."), so the knitter is walked through every piece.
 - Intervals that differ by size: when shaping happens every few rows and the interval differs by size ("decrease every 5th (5th) 6th (7th) round, 6 times"), make a section repeated that many times whose rows are one entry for the plain rows between shapings, such as "Knit {{4|4|5|6}} rounds.", followed by the shaping row. Then add any "continue until" part as its own section with repeat_type "until".
 - "At the same time": when two things run together (for example increases every other round while also working a stripe every 4th round), keep the main shaping as the rows and add a short step to each affected row reminding the knitter of the other, such as "Stripes: every 4th round is worked in the stripe color, starting with the 2nd increase round." Don't drop either instruction.
@@ -954,14 +996,21 @@ async function readPattern(patId) {
     guide.sections = (guide.sections || []).filter((s) => s.rows && s.rows.length);
     if (!guide.sections.length) throw new Error("Claude couldn’t find any rows in this PDF.");
     guide.sizes = Array.isArray(guide.sizes) && guide.sizes.length > 1 ? guide.sizes.map(String) : [];
+    guide.versions = Array.isArray(guide.versions) && guide.versions.length > 1
+      ? guide.versions.map((v) => ({ name: String((v && v.name) || "Version"), description: String((v && v.description) || "") }))
+      : [];
+    const nVersions = guide.versions.length;
+    const okVersions = (arr) => (Array.isArray(arr) ? arr.filter((i) => Number.isInteger(i) && i >= 0 && i < nVersions) : []);
     const nSizes = guide.sizes.length;
     const okSizes = (arr) => (Array.isArray(arr) ? arr.filter((i) => Number.isInteger(i) && i >= 0 && i < nSizes) : []);
     guide.sections.forEach((s) => {
       s.only_sizes = okSizes(s.only_sizes);
+      s.only_versions = okVersions(s.only_versions);
       s.repeat_times_by_size = Array.isArray(s.repeat_times_by_size) && s.repeat_times_by_size.length === nSizes && nSizes ? s.repeat_times_by_size : [];
       if (s.repeat_type === "times" && !(s.repeat_times > 1) && !s.repeat_times_by_size.some((t) => t > 1)) s.repeat_type = "once";
       s.rows.forEach((r) => {
         r.only_sizes = okSizes(r.only_sizes);
+        r.only_versions = okVersions(r.only_versions);
         if (!r.steps || !r.steps.length) r.steps = [r.label || "Work this row."];
       });
     });
@@ -1064,11 +1113,12 @@ function renderProjectInfo() {
   const p = cur(), pat = curPattern();
   $("projName").textContent = p.name || "Untitled project";
   const sizes = sizesOf(guideOf(pat)), sizeName = sizes.length && typeof p.sizeIdx === "number" ? sizes[p.sizeIdx] : "";
-  $("projMeta").textContent = (pat ? pat.name : "Pattern removed") + (sizeName ? " · size " + sizeName : "") + (p.started ? " · started " + fmtDate(p.started) : "") + (p.status === "finished" ? " · finished" : "");
+  const versions = versionsOf(guideOf(pat)), verName = versions.length && typeof p.versionIdx === "number" ? versionName(versions[p.versionIdx]) : "";
+  $("projMeta").textContent = (pat ? pat.name : "Pattern removed") + (verName ? " · " + verName : "") + (sizeName ? " · size " + sizeName : "") + (p.started ? " · started " + fmtDate(p.started) : "") + (p.status === "finished" ? " · finished" : "");
   const bits = [p.yarn, p.gauge].filter(Boolean);
   $("detailSum").textContent = bits.length ? bits.join(" · ") : "Yarn, gauge, notes";
   const dd = (label, v) => "<dt>" + label + "</dt>" + (v ? "<dd>" + esc(v) + "</dd>" : '<dd class="none">Not added</dd>');
-  $("detailList").innerHTML = (sizes.length ? dd("Size", sizeName) : "") + dd("Yarn", p.yarn) + dd("Gauge", p.gauge) + dd("Notes", p.notes) + dd("Started", fmtDate(p.started));
+  $("detailList").innerHTML = (versions.length ? dd("Version", verName) : "") + (sizes.length ? dd("Size", sizeName) : "") + dd("Yarn", p.yarn) + dd("Gauge", p.gauge) + dd("Notes", p.notes) + dd("Started", fmtDate(p.started));
   $("finishProj").textContent = p.status === "finished" ? "Mark as in progress" : "Mark finished";
 }
 
@@ -1076,16 +1126,19 @@ $("projBack").addEventListener("click", () => goHome("projects"));
 $("editProj").addEventListener("click", () => {
   const p = cur(); if (!p) return;
   openSheet({
-    title: "Edit details", submit: "Save changes", fields: detailFields(p, sizesOf(guideOf(curPattern()))),
+    title: "Edit details", submit: "Save changes", fields: detailFields(p, sizesOf(guideOf(curPattern())), versionsOf(guideOf(curPattern()))),
     onSubmit: (v) => {
       if (!v.name) throw new Error("Give the project a name.");
       Object.assign(p, { name: v.name, started: v.started, yarn: v.yarn, gauge: v.gauge, notes: v.notes });
       const newSize = v.size === undefined || v.size === "" ? p.sizeIdx : Number(v.size);
       const sizeChanged = sizesOf(guideOf(curPattern())).length && newSize !== p.sizeIdx;
+      const newVer = v.version === undefined || v.version === "" ? p.versionIdx : Number(v.version);
+      const verChanged = versionsOf(guideOf(curPattern())).length && newVer !== p.versionIdx;
+      if (verChanged) { p.versionIdx = newVer; p.progress.ticks = null; }
       if (sizeChanged) { p.sizeIdx = newSize; p.progress.ticks = null; }
       save("projects", p);
       renderProjectInfo();
-      if (sizeChanged) { renderTracker(true); toast("Size changed. Check your place with Set my place."); }
+      if (sizeChanged || verChanged) { renderTracker(true); toast((verChanged ? "Version" : "Size") + " changed. Check your place with Set my place."); }
     }
   });
 });
@@ -1103,7 +1156,7 @@ armed($("delProj2"), deleteCurrentProject);
 function renderTracker(animate) {
   const p = cur(); if (!p) return;
   const pat = curPattern(), g = guideForProject(p);
-  const ctx = g ? sizeCtx(g, p.sizeIdx) : null;
+  const ctx = g ? sizeCtx(g, p.sizeIdx, p.versionIdx) : null;
   const pr = p.progress || (p.progress = {});
   const card = $("card");
   let strip = "";
@@ -1148,7 +1201,10 @@ function renderTracker(animate) {
     const techs = techsInRow(r, g.techniques);
     let h = '<div class="rowhead"><div class="rownum">' + big + '</div><div class="rowmeta"><span class="rowlabel">' + esc(label) + "</span>" +
       (side ? '<span class="side ' + (r.side === "RS" ? "rs" : "ws") + '">' + side + "</span>" : "") + "</div></div>";
-    if (ctx && ctx.size === null) h += '<div class="sizenote">This pattern comes in ' + ctx.names.length + ' sizes. Choose yours under <b>Details \u2192 Edit details</b> to see only your numbers.</div>';
+    const missing = [];
+    if (ctx && ctx.names.length && ctx.size === null) missing.push(ctx.names.length + " sizes");
+    if (ctx && ctx.vnames.length && ctx.ver === null) missing.push(ctx.vnames.length + " versions");
+    if (missing.length) h += '<div class="sizenote">This pattern comes in ' + missing.join(" and ") + ". Choose yours under <b>Details \u2192 Edit details</b> to see only your " + (missing.length === 2 ? "size and version" : ctx.size === null && ctx.names.length ? "numbers" : "version") + ".</div>";
     if (r.label && pat.kind !== "builtin") h += '<p class="patlabel">' + fmtText(r.label, ctx) + "</p>";
     // long rows (sweater yokes, shaping) can switch to a tick-off checklist; ticks belong to this exact row and repeat
     const posKey = pr.sec + ":" + pr.row + ":" + pr.rep;
@@ -1297,7 +1353,7 @@ $("setplace").addEventListener("click", () => {
   if (g) {
     if (g.sections.length > 1) {
       h += '<label class="field" for="plSec" style="flex-basis:100%">Section<select id="plSec">' +
-        g.sections.map((s, i) => '<option value="' + i + '"' + (i === pr.sec ? " selected" : "") + ">" + (i + 1) + ". " + esc(plainText(s.title, sizeCtx(g, p.sizeIdx))) + "</option>").join("") + "</select></label>";
+        g.sections.map((s, i) => '<option value="' + i + '"' + (i === pr.sec ? " selected" : "") + ">" + (i + 1) + ". " + esc(plainText(s.title, sizeCtx(g, p.sizeIdx, p.versionIdx))) + "</option>").join("") + "</select></label>";
     }
     h += '<label class="field" for="plRow">Row<select id="plRow"></select></label>' +
       '<label class="field" for="plRep">Repeat number<input id="plRep" type="number" inputmode="numeric" min="1" value="' + pr.rep + '"></label>';
@@ -1310,7 +1366,7 @@ $("setplace").addEventListener("click", () => {
   panel.hidden = false;
   const fillRows = () => {
     const si = $("plSec") ? +$("plSec").value : 0;
-    $("plRow").innerHTML = g.sections[si].rows.map((r, i) => '<option value="' + i + '"' + (si === pr.sec && i === pr.row ? " selected" : "") + ">" + esc(plainText(r.label || "Row " + (i + 1), sizeCtx(g, p.sizeIdx))) + (r.side ? " (" + r.side + ")" : "") + "</option>").join("");
+    $("plRow").innerHTML = g.sections[si].rows.map((r, i) => '<option value="' + i + '"' + (si === pr.sec && i === pr.row ? " selected" : "") + ">" + esc(plainText(r.label || "Row " + (i + 1), sizeCtx(g, p.sizeIdx, p.versionIdx))) + (r.side ? " (" + r.side + ")" : "") + "</option>").join("");
   };
   if (g) { fillRows(); if ($("plSec")) $("plSec").addEventListener("change", fillRows); }
   $("plCancel").addEventListener("click", () => { panel.hidden = true; });
@@ -1379,7 +1435,7 @@ function editRowSheet(pat, secIdx, rowIdx, after) {
 function openPattern(id) {
   if (!S.patterns[id]) return;
   destroyViewers();
-  view.name = "pattern"; view.id = id; view.sub = "steps"; view.patSize = null;
+  view.name = "pattern"; view.id = id; view.sub = "steps"; view.patSize = null; view.patVer = null;
   show("pattern");
   renderPatternInfo();
   renderPatternBody();
@@ -1419,28 +1475,35 @@ function renderPatternBody() {
   const showPdf = hasPdf && view.sub === "pdf";
   $("app").classList.toggle("wide", showPdf);
   if (g && !showPdf) {
-    const sizes = sizesOf(g);
+    const sizes = sizesOf(g), versions = versionsOf(g);
     if (!hasSize(g, view.patSize)) view.patSize = null;
-    const ctx = sizeCtx(g, view.patSize);
-    const shown = sizedGuide(g, view.patSize);
+    if (!hasVersion(g, view.patVer)) view.patVer = null;
+    const ctx = sizeCtx(g, view.patSize, view.patVer);
+    const shown = variantGuide(g, view.patSize, view.patVer);
     let h = "";
+    if (versions.length) {
+      h += '<label class="field sizepick" for="patVerSel">Show version<select id="patVerSel"><option value="">All versions</option>' +
+        versions.map((v, i) => '<option value="' + i + '"' + (view.patVer === i ? " selected" : "") + ">" + esc(versionName(v)) + "</option>").join("") + "</select></label>";
+      h += '<ul class="versionlist">' + versions.map((v, i) => (view.patVer === null || view.patVer === i) ? "<li><b>" + esc(versionName(v)) + "</b>" + (v.description ? " \u2013 " + esc(v.description) : "") + "</li>" : "").join("") + "</ul>";
+    }
     if (sizes.length) {
       h += '<label class="field sizepick" for="patSizeSel">Show size<select id="patSizeSel"><option value="">All sizes (' + esc(sizes.join(", ")) + ")</option>" +
         sizes.map((n, i) => '<option value="' + i + '"' + (view.patSize === i ? " selected" : "") + ">" + esc(n) + "</option>").join("") + "</select></label>";
       if (g.sizeIssues) h += '<p class="hint warn">' + g.sizeIssues + (g.sizeIssues === 1 ? " number doesn\u2019t" : " numbers don\u2019t") + " have one value per size, so " + (g.sizeIssues === 1 ? "it shows" : "they show") + " every value. Check " + (g.sizeIssues === 1 ? "it" : "them") + " against the PDF and fix with Edit.</p>";
-    } else if (hasPdf && !Array.isArray(g.sizes)) {
-      h += '<p class="hint">If this pattern comes in several sizes, read it again (link at the bottom) to choose a size for each project.</p>';
+    }
+    if (hasPdf && (!Array.isArray(g.sizes) || !Array.isArray(g.versions))) {
+      h += '<p class="hint">If this pattern comes in several ' + (!Array.isArray(g.sizes) ? "sizes or versions" : "versions") + ', read it again (link at the bottom) to choose one for each project.</p>';
     }
     const nFlag = flaggedCount(g);
     if (nFlag) h += '<p class="hint warn">' + nFlag + (nFlag === 1 ? " row doesn\u2019t" : " rows don\u2019t") + " match the pattern\u2019s wording exactly. " + (nFlag === 1 ? "It\u2019s" : "They\u2019re") + " marked below; check " + (nFlag === 1 ? "it" : "each") + " against the PDF.</p>";
     if (g.overview) h += '<p class="overview">' + fmtText(g.overview, ctx) + "</p>";
     shown.sections.forEach((s, si) => {
-      h += '<div class="sec"><h3>' + fmtText(s.title, ctx) + (view.patSize === null ? onlyNote(s.only_sizes, ctx) : "") + "</h3>";
+      h += '<div class="sec"><h3>' + fmtText(s.title, ctx) + (view.patSize === null ? onlyNote(s.only_sizes, ctx) : "") + (view.patVer === null ? onlyVerNote(s.only_versions, ctx) : "") + "</h3>";
       const rt = repeatText(s, ctx);
       if (rt) h += '<p class="rpt">' + rt + "</p>";
       s.rows.forEach((r, ri) => {
         const src = r._src || [si, ri];
-        h += '<div class="rowcard"><p class="patlabel">' + fmtText(r.label, ctx) + (r.side ? ' <span class="side ' + (r.side === "RS" ? "rs" : "ws") + '">' + r.side + "</span>" : "") + (view.patSize === null ? onlyNote(r.only_sizes, ctx) : "") +
+        h += '<div class="rowcard"><p class="patlabel">' + fmtText(r.label, ctx) + (r.side ? ' <span class="side ' + (r.side === "RS" ? "rs" : "ws") + '">' + r.side + "</span>" : "") + (view.patSize === null ? onlyNote(r.only_sizes, ctx) : "") + (view.patVer === null ? onlyVerNote(r.only_versions, ctx) : "") +
           '</p><p class="instr">' + r.steps.map((t) => fmtStep(t, g.techniques, ctx)).join(" ") + "</p>" +
           (rowFlagged(r) ? sourceBox(r, true, src) : "") +
           (hasPdf ? '<button type="button" class="linkbtn" data-edit-sec="' + src[0] + '" data-edit-row="' + src[1] + '">Edit</button>' : "") + "</div>";
@@ -1456,6 +1519,8 @@ function renderPatternBody() {
     const rr = $("rereadBtn");
     if (rr) armed(rr, () => readPattern(pat.id));
     wireCheckButtons($("patSteps"), pat, () => renderPatternBody());
+    const vsel = $("patVerSel");
+    if (vsel) vsel.addEventListener("change", () => { view.patVer = vsel.value === "" ? null : Number(vsel.value); renderPatternBody(); });
     const sel = $("patSizeSel");
     if (sel) sel.addEventListener("change", () => { view.patSize = sel.value === "" ? null : Number(sel.value); renderPatternBody(); });
     $("patSteps").querySelectorAll("[data-edit-row]").forEach((b) => b.addEventListener("click", () =>
@@ -1787,7 +1852,7 @@ setInterval(() => { if (document.visibilityState === "visible") Sync.soon(0); },
 /* ============================================================
    Start
    ============================================================ */
-const APP_VERSION = "2026-12-26.2";
+const APP_VERSION = "2026-12-26.3";
 if ("serviceWorker" in navigator) {
   // when a new version takes over, reload once so it's used straight away (progress is already saved)
   const hadController = !!navigator.serviceWorker.controller;
